@@ -1,0 +1,44 @@
+{
+  "name": "dsh-auto-update",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Automatically update every third-party plugin installed in the current DSH profile to the newest version published in the plugin market. DSH 插件市场自动更新器。",
+  "type": "module",
+  "main": "./index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "icon.svg"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "plugin",
+    "update",
+    "auto-update",
+    "marketplace"
+  ],
+  "license": "MIT"
+}

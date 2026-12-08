@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+
+# 本地备份/调试残留
+*.bak
+*.bak-*
+*.log
+*.orig
+*.rej
+
+# 本地状态与密钥
+.env
+.env.*
+state.json
+backups/
+
+# 系统
+.DS_Store
+Thumbs.db

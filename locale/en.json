@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Auto update",
+    "description": "Keeps third-party plugins installed in this profile on the newest compatible version from the plugin marketplace. Runs on a timer, applies updates one at a time, re-enables bundles that an interrupted update left disabled, and reports honestly when a restart is required."
+  },
+  "tool": {
+    "status": "Show auto update status",
+    "run": "Run a plugin update check now",
+    "config": "Read or change auto update settings"
+  }
+}

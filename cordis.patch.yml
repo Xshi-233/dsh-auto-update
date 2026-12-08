@@ -1,0 +1,8 @@
+# dsh-auto-update —— profile 补丁
+#
+# 这一行把插件加载进 DSH 的 web-app 插件行。`config` 里的字段都是可选覆盖项，
+# 缺省值见 index.js 的 DEFAULT_SETTINGS；改完 HMR 会重载整行（改 enabled/interval 等
+# 运行时字段用 auto_update_config 工具，不必改这个文件、也不必重启）。
+- insert:
+    - id: auto-update
+      name: 'dsh-auto-update'
