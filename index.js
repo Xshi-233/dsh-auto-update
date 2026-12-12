@@ -1187,9 +1187,9 @@ export function apply(ctx, config) {
       }
     }
     const sources = [
+      ['github-api', `https://api.github.com/repos/${SELF_REPO}/contents/package.json`, fromGithubApi],
       ['github-raw', `https://raw.githubusercontent.com/${SELF_REPO}/main/package.json`, fromJson],
       ['jsdelivr', `https://cdn.jsdelivr.net/gh/${SELF_REPO}@main/package.json`, fromJson],
-      ['github-api', `https://api.github.com/repos/${SELF_REPO}/contents/package.json`, fromGithubApi],
       ['npm', `${REGISTRY}/${SELF_NAME}/latest`, fromJson],
     ]
     const problems = []
