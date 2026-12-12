@@ -169,6 +169,12 @@ window.__ModuleLoader__.load({
   align-items: center; justify-content: center; transition: all 140ms ease;
 }
 .dau-gear:hover { color: #1e2230; background: #fff; box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12); }
+.dau-selfup {
+  border: 1px solid #f0c48a; background: #fff7ed; color: #b45309;
+  font-family: inherit; font-size: 11px; line-height: 1; padding: 5px 9px;
+  border-radius: 999px; cursor: pointer; white-space: nowrap;
+}
+.dau-selfup:hover { background: #ffedd5; }
 .dau-mask {
   position: fixed; inset: 0; background: rgba(15, 23, 42, 0.34);
   backdrop-filter: blur(2px); z-index: 80; display: flex; align-items: flex-start;
@@ -565,6 +571,29 @@ window.__ModuleLoader__.load({
       const versions = (lastCheck && lastCheck.versions) || {}
       const available = Object.keys(versions)
 
+      const selfUpdate = (data && data.selfUpdate) || null
+      const applySelfUpdate = async () => {
+        setBusy('self')
+        setNote('正在检查自身版本…')
+        try {
+          const answer = await request('/self-update', { method: 'POST' })
+          if (answer && answer.action === 'staged') {
+            setNote(`自身 ${answer.latest || ''} 已装到磁盘，重启 DSH 后生效`)
+          } else if (answer && answer.action === 'link-install') {
+            setNote(answer.hint || '当前是本地链接安装，请在仓库里 git pull')
+          } else if (answer && answer.action === 'up-to-date') {
+            setNote('自身已是最新版本')
+          } else {
+            setNote(`自身更新失败：${(answer && (answer.detail || answer.error)) || '未知原因'}`)
+          }
+          await load()
+        } catch (error2) {
+          setNote(`自身更新失败：${String((error2 && error2.message) || error2)}`)
+        } finally {
+          setBusy('')
+        }
+      }
+
       const act = async (path, body, tag) => {
         setBusy(tag || path)
         try {
@@ -684,6 +713,14 @@ window.__ModuleLoader__.load({
               : `上次检查 ${fmtRelative(lastCheck && lastCheck.at)} · ${settings && settings.enabled ? `下一次自动检查 ${fmtClock(data.nextRunAt)}` : '自动检查已关闭'}`,
           }),
           h('span', { className: 'dau-spacer' }),
+          selfUpdate && selfUpdate.available
+            ? h('button', {
+                type: 'button',
+                className: 'dau-selfup',
+                title: `当前 ${selfUpdate.current || '?'}，最新 ${selfUpdate.latest || '?'}（来源 ${selfUpdate.source || '未知'}；安装方式 ${selfUpdate.install || '未知'}）`,
+                onClick: () => { void applySelfUpdate() },
+              }, `自身有新版 ${selfUpdate.latest}`)
+            : null,
           h('button', {
             type: 'button',
             className: 'dau-gear',

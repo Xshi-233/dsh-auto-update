@@ -1,6 +1,6 @@
 {
   "name": "dsh-auto-update",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Automatically update every third-party plugin installed in the current DSH profile to the newest version published in the plugin market. DSH 插件市场自动更新器。",
   "type": "module",

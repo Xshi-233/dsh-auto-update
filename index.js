@@ -346,7 +346,20 @@ export function apply(ctx, config) {
       for (const bundle of candidates) {
         const name = bundle.name
         if (name === SELF_NAME) {
-          record.skipped.push({ name, reason: 'self', detail: '不自动更新自身：更新它会在运行途中替换自己的代码' })
+          let self = null
+          try {
+            self = await checkSelfUpdate()
+          } catch {
+            self = null
+          }
+          record.skipped.push({
+            name,
+            reason: 'self',
+            detail:
+              self !== null && self.available === true
+                ? `不自动更新自身；仓库里已有 ${self.latest}（当前 ${self.current}），可在面板顶部手动更新`
+                : '不自动更新自身：更新它会在运行途中替换自己的代码',
+          })
           continue
         }
         if (bundle.update === 'git') {
@@ -845,6 +858,7 @@ export function apply(ctx, config) {
     lastRun: state.lastRun,
     lastCheck: state.lastCheck ?? null,
     pending: Array.isArray(state.pending) ? state.pending : [],
+    selfUpdate: state.selfUpdate ?? null,
     history: Array.isArray(state.history) ? state.history.slice(0, 6) : [],
     progress,
   })
@@ -1156,6 +1170,99 @@ export function apply(ctx, config) {
     return data
   }
 
+  /* ---------------- 自身版本自检：先看 GitHub 主分支，再看 npm ---------------- */
+  const SELF_REPO = 'Xshi-233/dsh-auto-update'
+  const SELF_META_TTL = 6 * 60 * 60 * 1000
+
+  const fetchSelfRemoteVersion = async () => {
+    const fromJson = (body) => (typeof body?.version === 'string' ? body.version : '')
+    const fromGithubApi = (body) => {
+      const raw = typeof body?.content === 'string' ? body.content : ''
+      if (raw === '') return ''
+      try {
+        const parsed = JSON.parse(globalThis.Buffer.from(raw, 'base64').toString('utf8'))
+        return typeof parsed?.version === 'string' ? parsed.version : ''
+      } catch {
+        return ''
+      }
+    }
+    const sources = [
+      ['github-raw', `https://raw.githubusercontent.com/${SELF_REPO}/main/package.json`, fromJson],
+      ['jsdelivr', `https://cdn.jsdelivr.net/gh/${SELF_REPO}@main/package.json`, fromJson],
+      ['github-api', `https://api.github.com/repos/${SELF_REPO}/contents/package.json`, fromGithubApi],
+      ['npm', `${REGISTRY}/${SELF_NAME}/latest`, fromJson],
+    ]
+    const problems = []
+    for (const [name, url, parse] of sources) {
+      try {
+        const response = await fetch(url, {
+          headers: { accept: 'application/json', 'user-agent': 'dsh-auto-update' },
+        })
+        if (!response.ok) {
+          problems.push(`${name} ${response.status}`)
+          continue
+        }
+        const version = parse(await response.json())
+        if (version !== '') return { source: name, version }
+        problems.push(`${name} empty`)
+      } catch (error) {
+        problems.push(`${name} ${messageOf(error)}`)
+      }
+    }
+    return { source: null, version: '', error: problems.join(' | ') }
+  }
+
+  const selfInstallKind = async () => {
+    try {
+      const text = await readFile(join(PROFILE_DIR, 'package.json'), 'utf8')
+      const manifest = JSON.parse(text)
+      const spec = manifest?.dependencies?.[SELF_NAME] ?? manifest?.devDependencies?.[SELF_NAME] ?? ''
+      if (typeof spec === 'string' && spec.startsWith('link:')) return { kind: 'link', spec: spec.slice(5) }
+      if (typeof spec === 'string' && spec !== '') return { kind: 'registry', spec }
+    } catch {
+      /* 读不到 profile 就当未知 */
+    }
+    return { kind: 'unknown', spec: '' }
+  }
+
+  /**
+   * 查自身有没有新版本。默认 6 小时缓存；force=true 强制重查。
+   * 只做「提示 + 手动更新」，绝不自动替换自己（运行途中替换自己的代码会崩）。
+   */
+  const checkSelfUpdate = async (force = false) => {
+    const current = await readPkgVersion(SELF_NAME)
+    const cached = state.selfUpdate
+    if (
+      cached !== undefined &&
+      cached !== null &&
+      force !== true &&
+      cached.current === current &&
+      Number.isFinite(Date.parse(cached.at)) &&
+      Date.now() - Date.parse(cached.at) < SELF_META_TTL
+    ) {
+      return cached
+    }
+    const remote = await fetchSelfRemoteVersion()
+    const head = parseSemver(current)
+    const tail = parseSemver(remote.version === '' ? current : remote.version)
+    const available = remote.version !== '' && head !== null && tail !== null && compareSemver(tail, head) > 0
+    const install = await selfInstallKind()
+    const result = {
+      at: iso(),
+      current,
+      latest: remote.version === '' ? null : remote.version,
+      available,
+      source: remote.source,
+      error: remote.error ?? null,
+      install: install.kind,
+      location: install.spec,
+      repo: SELF_REPO,
+    }
+    state.selfUpdate = result
+    await persist()
+    return result
+  }
+
   /** 体检：多重更新器、补丁条目重复、目录缺失，三类。 */
   const healthReport = async () => {
     const issues = []
@@ -1265,6 +1372,32 @@ export function apply(ctx, config) {
       [
         `${API_BASE}/api/state`,
         (req, res) => sendJson(res, 200, snapshot()),
+      ],
+      [
+        `${API_BASE}/api/self-update`,
+        async (req, res) => {
+          const method = String(req?.method ?? 'GET').toUpperCase()
+          if (method !== 'POST') return sendJson(res, 200, await checkSelfUpdate(false))
+          const status = await checkSelfUpdate(true)
+          if (status.available !== true) return sendJson(res, 200, { ...status, action: 'up-to-date' })
+          if (status.install === 'link') {
+            return sendJson(res, 200, {
+              ...status,
+              action: 'link-install',
+              hint: `当前是本地链接安装，请在仓库里更新：git -C "${status.location}" pull`,
+            })
+          }
+          try {
+            const result = await pluginManager.runPnpm(['add', `${SELF_NAME}@${status.latest}`, '--save-exact'])
+            const exitCode = typeof result?.exitCode === 'number' ? result.exitCode : null
+            if (exitCode !== 0) {
+              return sendJson(res, 500, { ...status, action: 'failed', detail: `pnpm 退出码 ${exitCode}` })
+            }
+            return sendJson(res, 200, { ...status, action: 'staged', detail: '已装到磁盘，重启 DSH 后生效' })
+          } catch (error) {
+            return sendJson(res, 500, { ...status, action: 'failed', detail: messageOf(error) })
+          }
+        },
       ],
       [
         `${API_BASE}/api/bundles`,
