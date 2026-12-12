@@ -1,0 +1,25 @@
+# 更新日志
+
+## 0.2.0 — 2026-12-12
+
+按使用者反馈修复三个问题，并统一了「先有退路再升级」的原则。
+
+### 修复
+
+- **自动更新不再没备份**：定时更新走 `installWithRetry()` 时，先 `backupPackage()` 把旧版本整份备份到 `~/.dsh/auto-update/backups/<包名>@<版本>-<时间>/`，再调 `pluginManager.updateBundle()`。备份失败就整轮跳过该包并记进 `failed`，不会再出现「升上去了但没有退路」。此前只有手动切版本的 `installExact()` 才备份，定时更新从不备份。
+- **更新后 `bundles` 被裁掉能自愈**：每轮真正安装前先把 `profile/package.json` 整份快照到 `backups/profile-<时间>/`，装完核对 `dsh.profile.bundles` 行数；变少就把快照原样写回，并把动作记进 `repaired`（面板「修复」列会显示 `manifest-restored`）。之前出现过一次更新后 `bundles` 从 25 行被裁到 2 行、21 个插件全不加载的事故，且当时没有任何快照可用。
+- **重启不再写死 Windows**：新增 `relaunch(execPath)`。Windows 仍用 `cmd.exe /c timeout + start`；macOS / Linux 改用 `sh -c 'sleep 2; exec "$0" "$@"'`，参数通过 argv 传递。同时监听 `child.on('error')`，`spawn` 失败只返回 `{ ok: false }`，`/api/restart` 回 500 并在界面提示「重启失败」，宿主不会被未捕获异常带走。macOS 上 `spawn('cmd.exe')` 的 `ENOENT` 曾直接触发宿主退出码 1（崩溃日志 `crash-2026-12-12T03-12-37-581Z-host.log`）。
+
+### 改进
+
+- `installed` 记录新增 `backup` 字段，指向本次更新前的备份 id，可直接在「备份与体检」页回滚。
+- `/api/restart` 改成「新进程真的拉起来了才退出自己」，返回 500 时进程继续运行。
+
+### 已知限制
+
+- 宿主 / 插件管理器在 `package-moved` 回放时整体重写 `profile/package.json` 的行为不在本插件里，本插件只能做事后自愈，没法从根上拦住；建议上游禁止该回放。
+- `pluginFiles` 分区不可移植，同步永不带本地插件 tarball（只进全量备份）。
+
+## 0.1.0 — 2026-12-08
+
+首个可用版本：面板化插件更新（列表 / 批量升级 / 版本回退 / 卸载 / 备份恢复 / 健康体检），支持定时检查、启动延迟、失败退避，以及 `auto_update_status`、`auto_update_run`、`auto_update_config` 三个工具。

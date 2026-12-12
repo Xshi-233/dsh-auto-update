@@ -94,15 +94,56 @@ function normalizeList(value, fallback) {
 /**
  * 延迟拉起一个新进程再退出自己。cmd 里先等 2 秒，保证 HTTP 响应和日志都落地。
  */
+/**
+ * 拉起一个新进程再退出自己。跨平台：
+ * - Windows：cmd.exe /c 先等 2 秒（让 HTTP 响应与日志落盘）再 start 新进程；
+ * - macOS / Linux：sh -c 'sleep 2; exec "$0" "$@"'，参数走 argv，不经 shell 拼接。
+ * 关键：spawn 失败只返回 { ok: false }，绝不留下未监听的 error 事件，
+ * 否则 Node 会把 ENOENT 当成未捕获异常把宿主带走（macOS 上就是这么崩的）。
+ */
+export function relaunch(execPath, argv = process.argv) {
+  const extra = argv && argv[1] && !String(argv[1]).startsWith('-') ? [String(argv[1])] : []
+  return new Promise((resolve) => {
+    let settled = false
+    const settle = (ok, error) => {
+      if (settled) return
+      settled = true
+      resolve({ ok, error })
+    }
+    let child
+    try {
+      if (process.platform === 'win32') {
+        const quoted = String(execPath).replace(/"/g, '""')
+        const passthrough = extra.length > 0 ? ` "${extra[0].replace(/"/g, '""')}"` : ''
+        const command = `timeout /t 2 /nobreak >nul & start "" "${quoted}"${passthrough}`
+        child = spawn('cmd.exe', ['/c', command], { detached: true, stdio: 'ignore', windowsHide: true })
+      } else {
+        child = spawn('sh', ['-c', 'sleep 2; exec "$0" "$@"', String(execPath), ...extra], {
+          detached: true,
+          stdio: 'ignore',
+        })
+      }
+    } catch (error) {
+      settle(false, error)
+      return
+    }
+    child.once('spawn', () => settle(true))
+    child.once('error', (error) => settle(false, error))
+    try {
+      child.unref()
+    } catch {
+      /* unref 失败不影响启动 */
+    }
+    setTimeout(() => settle(true), 1500)
+  })
+}
+
+/** 拉起成功后自己退出；失败则原样返回，由调用方提示「重启失败」。 */
 export function scheduleRestart(execPath) {
-  const quoted = String(execPath).replace(/"/g, '""')
-  const passthrough =
-    process.argv[1] && !process.argv[1].startsWith('-')
-      ? ` "${String(process.argv[1]).replace(/"/g, '""')}"`
-      : ''
-  const command = `timeout /t 2 /nobreak >nul & start "" "${quoted}"${passthrough}`
-  spawn('cmd.exe', ['/c', command], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
-  setTimeout(() => process.exit(0), 600)
+  return relaunch(execPath).then((result) => {
+    if (result.ok) setTimeout(() => process.exit(0), 400)
+    return result
+  })
 }
 
 export function normalizeSettings(config, base = DEFAULT_SETTINGS) {
@@ -364,7 +405,16 @@ export function apply(ctx, config) {
        * （被杀软、索引器或宿主自己的配置写入短暂占用），属瞬时冲突，退避几秒重跑通常就过。
        * 只对这类瞬时错误重试；真实的解析/校验失败不重试，避免把错误放大成多轮等待。 */
       const TRANSIENT_INSTALL_ERROR = /EPERM|EBUSY|EACCES|operation not permitted|resource busy|rename .*package\.json/i
+      /* 更新前先给旧版本留一份备份：备份失败就整轮跳过，宁可不升级也不留退路。 */
       const installWithRetry = async (name, target) => {
+        let backupId = null
+        try {
+          const before = await readPkgVersion(name)
+          const backup = await backupPackage(name, before)
+          backupId = backup?.id ?? null
+        } catch (error) {
+          throw new Error(`备份 ${name} 失败，已跳过本次更新：${messageOf(error)}`)
+        }
         let answer
         for (let attempt = 0; attempt <= 2; attempt += 1) {
           if (attempt > 0) await sleep(3000 * attempt)
@@ -378,9 +428,9 @@ export function apply(ctx, config) {
           const failed = answer?.result?.application === 'failed'
           const detail = `${answer?.result?.error?.message ?? ''} ${answer?.result?.error?.diagnostic ?? ''}`
           if (failed && attempt < 2 && TRANSIENT_INSTALL_ERROR.test(detail)) continue
-          return answer
+          return { answer, backupId }
         }
-        return answer
+        return { answer, backupId }
       }
 
       const pushPending = (item, reason) => {
@@ -404,6 +454,17 @@ export function apply(ctx, config) {
       }
 
       /* 第二步：按设置安装 */
+      /* 真正动手前先把 profile/package.json 整份快照下来，装完再核对（见第四步）。 */
+      let manifestSnapshot = null
+      if (applyMode && plan.length > 0) {
+        try {
+          manifestSnapshot = await snapshotProfileManifest()
+          record.manifestBackup = manifestSnapshot.id
+        } catch (error) {
+          record.manifestSnapshotError = messageOf(error)
+        }
+      }
+
       let appliedCounter = 0
       for (const item of plan) {
         const entry = { name: item.name, from: item.from, to: item.to }
@@ -419,7 +480,9 @@ export function apply(ctx, config) {
         appliedCounter += 1
         if (progress) progress = { ...progress, index: appliedCounter, current: item.name }
         try {
-          const answer = await installWithRetry(item.name, item.to)
+          const installed = await installWithRetry(item.name, item.to)
+          const answer = installed?.answer
+          if (installed?.backupId) entry.backup = installed.backupId
           /* 真实返回：{ from, to, step, result: { changed, application, stage, target, error?, packageResult? }, restore? } */
           const outcome = answer?.result
           const application = outcome?.application
@@ -526,6 +589,11 @@ export function apply(ctx, config) {
           }
         }
       }
+      /* 第四步：回归守护 —— bundles 行数变少说明插件被摘了，直接把 manifest 还原 */
+      if (manifestSnapshot) {
+        const guard = await guardProfileManifest(manifestSnapshot)
+        if (guard) record.repaired.push({ name: '*', action: guard.action, detail: guard.detail })
+      }
     } catch (error) {
       record.status = 'failed'
       record.error = messageOf(error)
@@ -559,7 +627,11 @@ export function apply(ctx, config) {
       ctx.logger?.info?.('dsh-auto-update: 更新完成，按设置自动重启 DSH')
       setTimeout(() => {
         try {
-          scheduleRestart(process.execPath)
+          void Promise.resolve(scheduleRestart(process.execPath)).then((result) => {
+            if (result && result.ok === false) {
+              ctx.logger?.warn?.(`dsh-auto-update: 自动重启失败 ${String((result.error && result.error.message) || result.error || 'spawn-failed')}`)
+            }
+          })
         } catch (error) {
           ctx.logger?.warn?.(`dsh-auto-update: 自动重启失败 ${error?.message ?? error}`)
         }
@@ -820,6 +892,45 @@ export function apply(ctx, config) {
     await cp(source, target, { recursive: true, force: true, dereference: true })
     await writeFile(join(target, '.backup.json'), JSON.stringify({ name, version: version ?? null, at: iso() }), 'utf8')
     return { id, name, version: version ?? null, at: iso() }
+  }
+
+  /* ---------------- profile package.json 快照与回归守护 ---------------- */
+  const profileManifestPath = () => join(PROFILE_DIR, 'package.json')
+  const bundlesOf = (manifest) => {
+    const list = manifest?.dsh?.profile?.bundles
+    return Array.isArray(list) ? list.filter((item) => typeof item === 'string') : []
+  }
+  const snapshotProfileManifest = async () => {
+    const text = await readFile(profileManifestPath(), 'utf8')
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const id = `profile-${stamp}`
+    const dir = join(backupRoot(), id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'package.json'), text, 'utf8')
+    const bundles = bundlesOf(JSON.parse(text))
+    await writeFile(
+      join(dir, 'backup.json'),
+      JSON.stringify({ kind: 'profile-manifest', at: iso(), bundles: bundles.length, list: bundles }, null, 2),
+      'utf8',
+    )
+    return { id, dir, text, bundles: bundles.length }
+  }
+  /** 更新完核对 bundles 行数：变少就把 manifest 原样写回去（插件被摘掉是最常见的崩法）。 */
+  const guardProfileManifest = async (snap) => {
+    if (!snap) return null
+    let now = -1
+    try {
+      now = bundlesOf(JSON.parse(await readFile(profileManifestPath(), 'utf8'))).length
+    } catch (error) {
+      return { action: 'manifest-unreadable', detail: messageOf(error) }
+    }
+    if (now >= snap.bundles) return null
+    try {
+      await writeFile(profileManifestPath(), snap.text, 'utf8')
+      return { action: 'manifest-restored', detail: `bundles ${snap.bundles} -> ${now}，已回滚到快照 ${snap.id}` }
+    } catch (error) {
+      return { action: 'manifest-restore-failed', detail: `${snap.id}: ${messageOf(error)}` }
+    }
   }
 
   const listBackups = async () => {
@@ -1257,19 +1368,15 @@ export function apply(ctx, config) {
         `${API_BASE}/api/restart`,
         async (req, res) => {
           const execPath = process.execPath
-          sendJson(res, 200, { restarting: true, execPath })
+          const result = await relaunch(execPath)
+          if (!result.ok) {
+            const detail = String((result.error && result.error.message) || result.error || 'spawn-failed')
+            ctx.logger?.warn?.(`dsh-auto-update: 重启失败 ${detail}`)
+            return sendJson(res, 500, { restarting: false, execPath, error: detail })
+          }
           ctx.logger?.info?.(`dsh-auto-update: 重启 DSH -> ${execPath}`)
-          setTimeout(() => {
-            try {
-              const quoted = String(execPath).replace(/"/g, '""')
-              const passthrough = process.argv[1] && !process.argv[1].startsWith('-') ? ` "${String(process.argv[1]).replace(/"/g, '""')}"` : ''
-              const command = `timeout /t 2 /nobreak >nul & start "" "${quoted}"${passthrough}`
-              spawn('cmd.exe', ['/c', command], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
-            } catch (error) {
-              ctx.logger?.warn?.(`dsh-auto-update: 重启命令失败 ${error?.message ?? error}`)
-            }
-            setTimeout(() => process.exit(0), 600)
-          }, 120)
+          sendJson(res, 200, { restarting: true, execPath })
+          setTimeout(() => process.exit(0), 500)
         },
       ],
       [
