@@ -63,6 +63,27 @@ window.__ModuleLoader__.load({
       return `${minutes} 分 ${seconds} 秒`
     }
 
+    /* 失败原因：把后端错误码翻成人话，detail 作为第二行补充 */
+    const FAIL_REASONS = {
+      'bundle-in-use': '插件正在运行，热替换被拒绝（重启 DSH 后会自动重试）',
+      'cancelled': '安装被取消',
+      'restore-failed': '更新失败，旧版本回装也没成功，需要手动重装',
+      'threw': '安装过程抛错',
+      'unknown': '未知原因',
+    }
+
+    function failReason(item) {
+      const code = String((item && item.error) || 'unknown')
+      const label = FAIL_REASONS[code] || code
+      const raw = String((item && item.detail) || '').trim()
+      const detail = raw === label ? '' : raw
+      return { label, detail }
+    }
+
+    function failCount(run) {
+      return Array.isArray(run && run.failed) ? run.failed.length : 0
+    }
+
     function fmtInterval(minutes) {
       if (typeof minutes !== 'number') return '—'
       if (minutes < 60) return `${minutes} 分钟`
@@ -322,6 +343,13 @@ window.__ModuleLoader__.load({
   outline: none;
 }
 .dau-search:focus { border-color: rgba(59, 130, 246, 0.55); }
+.dau-row-block { align-items: flex-start; gap: 8px; }
+.dau-fail-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.dau-fail-head { display: flex; align-items: baseline; gap: 8px; }
+.dau-fail-reason { font-size: 12px; color: #b91c1c; }
+.dau-fail-detail { font-size: 11.5px; color: #8a90a0; word-break: break-word; }
+.dau-fail-count { font-size: 12px; color: #b91c1c; }
+
 .dau-empty {
   border: 1px dashed var(--dau-line);
   border-radius: 14px;
@@ -625,6 +653,13 @@ window.__ModuleLoader__.load({
       }
 
       const statusOf = (row) => {
+        const failedHit = lastRun && Array.isArray(lastRun.failed)
+          ? lastRun.failed.find((item2) => item2 && item2.name === row.name)
+          : null
+        if (failedHit) {
+          const reason = failReason(failedHit)
+          return { tone: 'red', text: '上次失败', title: `原因：${reason.label}${reason.detail ? `（${reason.detail}）` : ''}` }
+        }
         if (versions[row.name]) return { tone: 'amber', text: `可更新 ${versions[row.name].to}` }
         if (lastRun && Array.isArray(lastRun.installed) && lastRun.installed.some((item2) => item2 && item2.name === row.name)) {
           return { tone: 'green', text: '本次已更新' }
@@ -905,7 +940,7 @@ window.__ModuleLoader__.load({
                           h('span', { className: 'dau-name' }, row.name),
                           h('span', { className: 'dau-meta' }, row.version || '—'),
                           h('span', { className: 'dau-spacer' }),
-                          h(Pill, { tone: state.tone, text: state.text }),
+                          h(Pill, { tone: state.tone, text: state.text, title: state.title || '' }),
                         ),
                         open
                           ? h('div', { className: 'dau-versions' },
@@ -987,11 +1022,21 @@ window.__ModuleLoader__.load({
                     : h('div', { className: 'dau-empty' }, '这次没有安装任何更新'),
                   failedThisRun.length > 0
                     ? h('div', { className: 'dau-card-list' },
-                        failedThisRun.map((item2, index) => h('div', { className: 'dau-row', key: `f:${item2.name || index}` },
-                          h(Pill, { tone: 'red', text: '失败' }),
-                          h('span', { className: 'dau-name' }, item2.name || '未知'),
-                          h('span', { className: 'dau-meta' }, String((item2 && (item2.error || item2.detail || item2.reason)) || '').slice(0, 140)),
-                        )),
+                        failedThisRun.map((item2, index) => {
+                          const reason = failReason(item2)
+                          const range = (item2.from || item2.to) ? `${item2.from || '?'} → ${item2.to || '?'}` : ''
+                          return h('div', { className: 'dau-row dau-row-block', key: `f:${item2.name || index}` },
+                            h(Pill, { tone: 'red', text: '失败' }),
+                            h('div', { className: 'dau-fail-body' },
+                              h('div', { className: 'dau-fail-head' },
+                                h('span', { className: 'dau-name' }, item2.name || '未知'),
+                                range ? h('span', { className: 'dau-arrow' }, range) : null,
+                              ),
+                              h('div', { className: 'dau-fail-reason' }, `原因：${reason.label}`),
+                              reason.detail ? h('div', { className: 'dau-fail-detail' }, reason.detail) : null,
+                            ),
+                          )
+                        }),
                       )
                     : null,
                   history.length > 1
@@ -1003,6 +1048,9 @@ window.__ModuleLoader__.load({
                             h('span', { className: 'dau-meta' }, fmtClock(run.startedAt)),
                             h('span', { className: 'dau-spacer' }),
                             h('span', { className: 'dau-meta' }, `检查 ${run.checked || 0} · 更新 ${(run.installed || []).length}`),
+                            failCount(run) > 0
+                              ? h('span', { className: 'dau-fail-count' }, `失败 ${failCount(run)}`)
+                              : null,
                           )),
                         ),
                       )

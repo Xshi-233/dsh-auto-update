@@ -458,12 +458,22 @@ export function apply(ctx, config) {
        * 运行时只是普通属性，拿得到就用；拿不到就退回排队。 */
       const stageOnDisk = async (name, target) => {
         const runPnpm = pluginManager && pluginManager.runPnpm
-        if (typeof runPnpm !== 'function') return null
-        const result = await runPnpm.call(pluginManager, ['add', `${name}@${target}`, '--save-exact'])
+        if (typeof runPnpm !== 'function') return { ok: false, reason: '当前 DSH 没有暴露 runPnpm，无法预装到磁盘' }
+        let result
+        try {
+          result = await runPnpm.call(pluginManager, ['add', `${name}@${target}`, '--save-exact'])
+        } catch (error) {
+          return { ok: false, reason: `pnpm 抛错：${messageOf(error)}` }
+        }
+        if (result && result.kind !== undefined) {
+          return { ok: false, reason: `插件管理器拒绝（${result.kind}）：运行中不允许改动磁盘上的 bundle` }
+        }
         const exitCode = typeof result?.exitCode === 'number' ? result.exitCode : null
-        if (exitCode !== 0) return null
-        if (result?.kind !== undefined) return null
-        return { staged: true }
+        if (exitCode !== 0) {
+          const tail = String(result?.output || result?.stderr || '').trim().split('\n').slice(-2).join(' ').slice(0, 160)
+          return { ok: false, reason: `pnpm 退出码 ${exitCode === null ? '未知' : exitCode}${tail ? `：${tail}` : ''}` }
+        }
+        return { ok: true }
       }
 
       /* 第二步：按设置安装 */
@@ -505,13 +515,13 @@ export function apply(ctx, config) {
             const conflict = /bundle-in-use|in use|占用/i.test(detail)
             if (conflict) {
               /* 运行中被占用的包改不了热代码，改为把新版本直接铺到磁盘：重启即生效。 */
-              let staged = null
+              let staged = { ok: false, reason: '未知原因' }
               try {
                 staged = await stageOnDisk(item.name, item.to)
               } catch (stageError) {
-                staged = null
+                staged = { ok: false, reason: messageOf(stageError) }
               }
-              if (staged !== null) {
+              if (staged.ok) {
                 record.installed.push({
                   ...entry,
                   step: 'prestaged',
@@ -528,7 +538,9 @@ export function apply(ctx, config) {
                 ...entry,
                 step: answer?.step ?? outcome?.stage ?? 'unknown',
                 error: error?.code ?? 'unknown',
-                detail,
+                detail: staged.reason
+                  ? `运行中占用，预装到磁盘也失败：${staged.reason}`
+                  : (detail || '运行中占用，且预装到磁盘失败'),
               })
               pushPending(item, 'bundle-in-use')
               continue
